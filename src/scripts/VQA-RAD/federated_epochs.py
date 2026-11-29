@@ -1,7 +1,9 @@
 from datetime import datetime
 import json
 import os
+import glob
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import gc
 import time
 import torch
@@ -12,7 +14,7 @@ import csv
 import numpy as np
 import torch.nn as nn
 from datasets import load_dataset, Dataset
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, get_peft_model_state_dict
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, get_peft_model_state_dict, set_peft_model_state_dict
 from sklearn.metrics import f1_score
 from PIL import Image
 from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -284,10 +286,11 @@ class QwenMedVQA:
 
         torch_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
 
+        target_device_map = {"": 0} if self.device == "cuda" else self.device
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,
             quantization_config=quantization_config,
-            device_map="auto" if use_4bit else self.device,
+            device_map=target_device_map if use_4bit else self.device,
             torch_dtype=torch_dtype
         )
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -314,7 +317,16 @@ class QwenMedVQA:
 
         prompt_len = inputs['input_ids'].shape[1]
         raw_ans = self.tokenizer.decode(output_ids[0][prompt_len:], skip_special_tokens=True).strip()
+        del inputs, output_ids
         return raw_ans
+
+def set_model_lora_weights(model, weights, device="cuda"):
+    target_device = device if isinstance(device, torch.device) else torch.device(device if device else "cpu")
+    if target_device.type == "cuda":
+        device_weights = {k: v.to(target_device) for k, v in weights.items()}
+    else:
+        device_weights = weights
+    set_peft_model_state_dict(model, device_weights)
 
 # --- Virtual Client ---
 class VirtualClient:
@@ -322,7 +334,7 @@ class VirtualClient:
         self.client_id = client_id
         self.local_dataset = local_dataset
         self.rag_contexts = rag_contexts
-        self.lora_weights = {k: v.clone() for k, v in initial_weights.items()}
+        self.lora_weights = {k: v.clone().cpu() for k, v in initial_weights.items()}
 
     def train_local(self, shared_slm, epochs=1):
         import torch.optim as optim
@@ -332,10 +344,16 @@ class VirtualClient:
         tokenizer = shared_slm.tokenizer
         device = shared_slm.device
         
-        model.load_state_dict(self.lora_weights, strict=False)
+        set_model_lora_weights(model, self.lora_weights, device)
         model.train()
+        model.config.use_cache = False
         
-        optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4)
+        try:
+            import bitsandbytes as bnb
+            optimizer = bnb.optim.PagedAdamW8bit(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4)
+        except Exception:
+            import torch.optim as optim
+            optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4)
         scaler = torch.amp.GradScaler('cuda') if torch.cuda.is_available() else None
         
         total_loss = 0.0
@@ -343,11 +361,12 @@ class VirtualClient:
         accumulation_steps = 4
         
         indices = list(range(len(self.local_dataset)))
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
         
         for epoch in range(epochs):
             random.shuffle(indices)
             epoch_indices = indices
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             
             for i, idx in enumerate(epoch_indices):
                 sample = self.local_dataset[idx]
@@ -367,7 +386,7 @@ class VirtualClient:
                 input_ids = prompt_ids + answer_ids
                 labels = [-100] * len(prompt_ids) + answer_ids
                 
-                max_length = 512
+                max_length = 256
                 if len(input_ids) > max_length:
                     input_ids = input_ids[:max_length]
                     labels = labels[:max_length]
@@ -386,25 +405,29 @@ class VirtualClient:
                     
                     if (i + 1) % accumulation_steps == 0 or (i + 1) == len(epoch_indices):
                         scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                         scaler.step(optimizer)
                         scaler.update()
-                        optimizer.zero_grad()
+                        optimizer.zero_grad(set_to_none=True)
+                        clear_memory()
                 else:
                     outputs = model(**inputs)
                     loss = outputs.loss / accumulation_steps
                     loss.backward()
                     
                     if (i + 1) % accumulation_steps == 0 or (i + 1) == len(epoch_indices):
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                         optimizer.step()
-                        optimizer.zero_grad()
+                        optimizer.zero_grad(set_to_none=True)
+                        clear_memory()
                 
-                total_loss += loss.item() * accumulation_steps
+                loss_val = loss.item() * accumulation_steps
+                total_loss += loss_val
                 steps += 1
+                del inputs, outputs, loss
                 
                 if i % 10 == 0:
-                    print(f"    [{self.client_id}] Epoch {epoch+1}/{epochs} | Step {i}/{len(epoch_indices)} | Loss: {loss.item() * accumulation_steps:.4f}   ", end="\r")
+                    print(f"    [{self.client_id}] Epoch {epoch+1}/{epochs} | Step {i}/{len(epoch_indices)} | Loss: {loss_val:.4f}   ", end="\r")
                     
         print() 
         avg_loss = total_loss / steps if steps > 0 else 0.0
@@ -417,12 +440,20 @@ class VirtualClient:
             else:
                 self.lora_weights[name] = param.clone().detach().cpu()
                 
+        optimizer.zero_grad(set_to_none=True)
+        del optimizer
+        if scaler is not None:
+            del scaler
+        model.zero_grad(set_to_none=True)
+        model.config.use_cache = True
+        clear_memory()
         return self.lora_weights, avg_loss
 
 def clear_memory():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
 def format_scores_for_json(c_scores, o_scores, question_type="all"):
     res = {}
@@ -636,6 +667,16 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
         client_rag_contexts.append(rag_ctx)
 
     del biomed_model
+    if 'preprocess' in locals():
+        del preprocess
+    if 'biomed_tokenizer' in locals():
+        del biomed_tokenizer
+    if 'retriever_global' in locals():
+        del retriever_global
+    if 'eval_queries' in locals():
+        del eval_queries
+    if 'val_queries' in locals():
+        del val_queries
     clear_memory()
     print("\n[RAG] BiomedCLIP freed from GPU. Proceeding to load Qwen LLM...")
 
@@ -666,7 +707,8 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
 
     print("\n>>> INITIALIZING SHARED QWEN2.5-1.5B TEXT ENGINE...")
     shared_slm = QwenMedVQA(model_id="Qwen/Qwen2.5-1.5B-Instruct", use_4bit=True)
-    shared_slm.model = prepare_model_for_kbit_training(shared_slm.model)
+    shared_slm.model = prepare_model_for_kbit_training(shared_slm.model, use_gradient_checkpointing=True)
+    shared_slm.model.gradient_checkpointing_enable()
     lora_config = LoraConfig(
         r=16, 
         lora_alpha=32, 
@@ -685,7 +727,6 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
             initial_lora_weights[k] = v.clone().cpu()
 
     print(f"\n==================== EXPERIMENT: VQA-RAD ({num_clients} CLIENTS | EPOCHS = {epochs}) ====================")
-    shared_slm.model.load_state_dict(initial_lora_weights, strict=False)
     
     checkpoint_rad = f"./model_checkpoints/lora_qwen1.5b_rad_{num_clients}clients_{num_rounds}rounds_{epochs}epochs_{split_type}_a{alpha_str}_textonly.pt"
     os.makedirs("./model_checkpoints", exist_ok=True)
@@ -722,7 +763,7 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
         if start_round > num_rounds:
             print("Loading saved weights and skipping training...")
             actual_rounds = "Loaded from checkpoint"
-            shared_slm.model.load_state_dict(global_weights, strict=False)
+            set_model_lora_weights(shared_slm.model, global_weights, shared_slm.device)
             if final_val_loss == 0.0:
                 final_val_loss = compute_dataset_loss(shared_slm, vqa_rad_val, val_rag_contexts, question_type=question_type)
             if final_train_loss == 0.0:
@@ -745,6 +786,7 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
                 weights, loss = client.train_local(shared_slm, epochs=epochs)
                 client_weights_list.append(weights)
                 client_losses.append(loss)
+                clear_memory()
                 
             client_sizes = [len(c.local_dataset) for c in clients]
             global_weights = server.aggregate_weights(client_weights_list, client_sizes=client_sizes)
@@ -755,7 +797,7 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
             total_samples = sum(client_sizes)
             round_train_loss = sum(l * s for l, s in zip(client_losses, client_sizes)) / total_samples if total_samples > 0 else sum(client_losses) / len(client_losses)
 
-            shared_slm.model.load_state_dict(global_weights, strict=False)
+            set_model_lora_weights(shared_slm.model, global_weights, shared_slm.device)
             round_val_loss = compute_dataset_loss(shared_slm, vqa_rad_val, val_rag_contexts, question_type=question_type)
 
             train_loss_history.append(round_train_loss)
@@ -799,7 +841,7 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
         "Training_Time_Seconds": total_train_time_rad
     }
     
-    shared_slm.model.load_state_dict(global_weights, strict=False)
+    set_model_lora_weights(shared_slm.model, global_weights, shared_slm.device)
     print("\nEvaluating VQA-RAD Validation Set...")
     val_c, val_o, val_t = evaluate_dataset(shared_slm, vqa_rad_val, val_rag_contexts, evaluator, question_type=question_type)
     val_scores = format_scores_for_json(val_c, val_o, question_type=question_type)
@@ -825,8 +867,22 @@ def run_federated_simulation(num_clients, num_rounds, epochs, split_type, alpha,
 
     if 'clients' in locals():
         del clients
-    del client_datasets_rad
-    del shared_slm
+    if 'client_datasets_rad' in locals():
+        del client_datasets_rad
+    if 'vqa_rad_train' in locals():
+        del vqa_rad_train
+    if 'vqa_rad_val' in locals():
+        del vqa_rad_val
+    if 'vqa_rad_eval' in locals():
+        del vqa_rad_eval
+    if 'eval_rag_contexts' in locals():
+        del eval_rag_contexts
+    if 'val_rag_contexts' in locals():
+        del val_rag_contexts
+    if 'client_rag_contexts' in locals():
+        del client_rag_contexts
+    if 'shared_slm' in locals():
+        del shared_slm
     clear_memory()
 
     return results_dict
@@ -894,7 +950,7 @@ def save_summary_csv(results_list, csv_path):
     print(f"\n[CSV Summary] All results aggregated and saved to: {csv_path}")
 
 def get_user_setup():
-    print("=== Federated Learning Multi-Client Simulation (VQA-RAD: Loop Local Epochs E = 1 to 5) ===")
+    print("=== Federated Learning Multi-Client Simulation (VQA-RAD: Loop Local Epochs E = 5) ===")
     
     while True:
         try:
@@ -947,10 +1003,34 @@ def get_user_setup():
 if __name__ == "__main__":
     num_clients_input, rounds_input, split_input, alpha_input, qtype_input, max_samples_input = get_user_setup()
     
-    epoch_list = list(range(1, 6))
+    alpha_str = str(alpha_input) if split_input == 'non-iid' else "NA"
+    epoch_list = list(range(5, 6))
     csv_path = os.path.join("./data", "VQA-RAD-epochs.csv")
     
     all_experiment_results = []
+    
+    # Load previously completed epoch results (1 to 4) if they exist
+    for prev_ep in range(1, 5):
+        prev_json = os.path.join(
+            "./data", 
+            f"eval_results_{num_clients_input}clients_epochs{prev_ep}_{rounds_input}rounds_{split_input.upper()}_a{alpha_str}_textonly_VQA-RAD.json"
+        )
+        if not os.path.exists(prev_json):
+            fallback = glob.glob(os.path.join(
+                "./data",
+                f"eval_results_{num_clients_input}clients_epochs{prev_ep}_*rounds_{split_input.upper()}_a{alpha_str}_textonly_VQA-RAD.json"
+            ))
+            if fallback:
+                prev_json = fallback[0]
+                
+        if os.path.exists(prev_json):
+            try:
+                with open(prev_json, "r", encoding="utf-8") as f:
+                    prev_dict = json.load(f)
+                    all_experiment_results.append(prev_dict)
+                    print(f"[RESUME] Loaded previous results for Epoch {prev_ep} from {prev_json}")
+            except Exception as e:
+                print(f"[WARNING] Could not load {prev_json}: {e}")
     
     for ep in epoch_list:
         print(f"\n==================================================================")
@@ -973,6 +1053,6 @@ if __name__ == "__main__":
         clear_memory()
         
     print(f"\n==================================================================")
-    print(f"   ALL EXPERIMENTS (EPOCHS = 1 TO 5) COMPLETED SUCCESSFULLY!")
+    print(f"   ALL EXPERIMENTS (EPOCH = 5) COMPLETED SUCCESSFULLY!")
     print(f"   Summary CSV saved at: {csv_path}")
     print(f"==================================================================")
